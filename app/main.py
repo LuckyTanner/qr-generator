@@ -7,16 +7,17 @@ from typing import Optional
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from PIL import Image, UnidentifiedImageError
+from PIL import Image, ImageOps, UnidentifiedImageError
 from pydantic import HttpUrl, TypeAdapter, ValidationError
 from sqlalchemy import desc
 from sqlalchemy.orm import Session
 
 from . import models, schemas
-from .database import Base, SessionLocal, engine
+from .database import Base, SessionLocal, add_missing_columns, engine
 from .qr_style import DEFAULT_ACCENT, DEFAULT_BACKGROUND, build_qr_image
 
 Base.metadata.create_all(bind=engine)
+add_missing_columns()
 
 STATIC_DIR = pathlib.Path(__file__).parent / "static"
 UPLOADS_DIR = STATIC_DIR / "uploads"
@@ -26,6 +27,7 @@ ALPHABET = string.ascii_letters + string.digits
 MAX_PHOTO_BYTES = 8 * 1024 * 1024
 ALLOWED_PHOTO_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}
 URL_ADAPTER = TypeAdapter(HttpUrl)
+STORED_PHOTO_MAX_SIDE = 1600  # plenty for a QR render; keeps the database small
 
 app = FastAPI(title="Dynamic QR Code Generator")
 
@@ -96,6 +98,37 @@ async def _load_photo(photo: Optional[UploadFile]) -> tuple[Optional[bytes], Opt
     return content, ext
 
 
+def _photo_for_storage(content: bytes) -> bytes:
+    """Resize + re-encode an upload as JPEG so it's small enough to keep in the database."""
+    img = ImageOps.exif_transpose(Image.open(io.BytesIO(content)))
+    if img.mode in ("RGBA", "LA", "P"):
+        img = img.convert("RGBA")
+        flat = Image.new("RGB", img.size, (255, 255, 255))
+        flat.paste(img, mask=img.split()[-1])
+        img = flat
+    else:
+        img = img.convert("RGB")
+    img.thumbnail((STORED_PHOTO_MAX_SIDE, STORED_PHOTO_MAX_SIDE))
+    out = io.BytesIO()
+    img.save(out, format="JPEG", quality=88)
+    return out.getvalue()
+
+
+def _stored_photo(qr_code: models.QRCode) -> Optional[Image.Image]:
+    """The code's photo: from the database, or (older codes) from the uploads folder."""
+    if qr_code.photo_data:
+        img = Image.open(io.BytesIO(qr_code.photo_data))
+        img.load()
+        return img
+    if qr_code.photo_filename:
+        photo_path = UPLOADS_DIR / qr_code.photo_filename
+        if photo_path.exists():
+            img = Image.open(photo_path)
+            img.load()
+            return img
+    return None
+
+
 @app.post("/codes", response_model=None)
 async def create_code(
     request: Request,
@@ -106,19 +139,21 @@ async def create_code(
     db: Session = Depends(get_db),
 ):
     destination_url = _validate_url(url)
-    photo_bytes, photo_ext = await _load_photo(photo)
+    photo_bytes, _ = await _load_photo(photo)
 
     short_code = generate_short_code(db)
 
     photo_filename = None
+    photo_data = None
     if photo_bytes is not None:
-        photo_filename = f"{short_code}{photo_ext}"
-        (UPLOADS_DIR / photo_filename).write_bytes(photo_bytes)
+        photo_filename = f"{short_code}.jpg"
+        photo_data = _photo_for_storage(photo_bytes)
 
     qr_code = models.QRCode(
         short_code=short_code,
         destination_url=destination_url,
         photo_filename=photo_filename,
+        photo_data=photo_data,
         accent_color=accent_color,
         background_color=background_color,
     )
@@ -152,12 +187,7 @@ def get_qr_image(short_code: str, request: Request, db: Session = Depends(get_db
     qr_code = get_code_or_404(db, short_code)
     short_url = f"{request.base_url}r/{short_code}"
 
-    pil_photo = None
-    if qr_code.photo_filename:
-        photo_path = UPLOADS_DIR / qr_code.photo_filename
-        if photo_path.exists():
-            pil_photo = Image.open(photo_path)
-            pil_photo.load()
+    pil_photo = _stored_photo(qr_code)
 
     img = build_qr_image(
         short_url,

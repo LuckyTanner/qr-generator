@@ -1,6 +1,6 @@
 from datetime import datetime, timezone
 
-from sqlalchemy import Column, DateTime, ForeignKey, Integer, String
+from sqlalchemy import Column, DateTime, ForeignKey, Integer, LargeBinary, String
 from sqlalchemy.orm import relationship
 
 from .database import Base
@@ -19,6 +19,9 @@ class QRCode(Base):
     created_at = Column(DateTime, default=utcnow, nullable=False)
     scan_count = Column(Integer, default=0, nullable=False)
     photo_filename = Column(String, nullable=True)
+    # The uploaded photo itself (resized JPEG), kept in the database so photo QR
+    # codes still render after the server's disk is wiped.
+    photo_data = Column(LargeBinary, nullable=True)
     accent_color = Column(String, nullable=True)
     background_color = Column(String, nullable=True)
 
