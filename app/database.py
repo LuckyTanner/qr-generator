@@ -9,9 +9,13 @@ from sqlalchemy.orm import declarative_base, sessionmaker
 # Local development: leave it unset to use a SQLite file next to the app.
 SQLALCHEMY_DATABASE_URL = os.environ.get("DATABASE_URL", "sqlite:///./qrcodes.db").strip()
 
-# Many hosts hand out "postgres://", which SQLAlchemy no longer accepts.
-if SQLALCHEMY_DATABASE_URL.startswith("postgres://"):
-    SQLALCHEMY_DATABASE_URL = "postgresql://" + SQLALCHEMY_DATABASE_URL[len("postgres://"):]
+# Pin the Postgres driver to psycopg (v3) explicitly. Hosts hand out "postgres://"
+# or "postgresql://" URLs, and which driver SQLAlchemy picks for those depends on
+# its version, so a plain URL can break the app after a dependency update.
+for prefix in ("postgres://", "postgresql://"):
+    if SQLALCHEMY_DATABASE_URL.startswith(prefix):
+        SQLALCHEMY_DATABASE_URL = "postgresql+psycopg://" + SQLALCHEMY_DATABASE_URL[len(prefix):]
+        break
 
 IS_SQLITE = SQLALCHEMY_DATABASE_URL.startswith("sqlite")
 
