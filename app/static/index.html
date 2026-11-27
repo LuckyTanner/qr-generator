@@ -169,14 +169,43 @@ const codesTable = document.getElementById('codes-table');
 const codesBody = document.getElementById('codes-body');
 const emptyMsg = document.getElementById('empty');
 
+// Admin password: asked for once, then remembered in this browser only.
+const PW_KEY = 'qr-admin-password';
+function getPassword() {
+  try { return localStorage.getItem(PW_KEY) || ''; } catch (e) { return ''; }
+}
+function setPassword(pw) {
+  try { pw ? localStorage.setItem(PW_KEY, pw) : localStorage.removeItem(PW_KEY); } catch (e) {}
+}
+async function api(url, opts = {}, retry = true) {
+  opts.headers = Object.assign({}, opts.headers, { 'X-Admin-Password': getPassword() });
+  const res = await fetch(url, opts);
+  if (res.status === 401 && retry) {
+    const pw = window.prompt(getPassword() ? 'Wrong password. Enter your admin password:' : 'Enter your admin password:');
+    if (pw === null) return res;
+    setPassword(pw.trim());
+    return api(url, opts, false);
+  }
+  if (res.status === 401) setPassword('');
+  return res;
+}
+
 function fmtDate(iso) {
   const d = new Date(iso);
   return d.toLocaleString();
 }
 
 async function loadCodes() {
-  const res = await fetch('/codes');
+  const res = await api('/codes');
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    emptyMsg.textContent = err.detail || 'Could not load your codes.';
+    emptyMsg.style.display = 'block';
+    codesTable.style.display = 'none';
+    return;
+  }
   const codes = await res.json();
+  emptyMsg.textContent = 'No codes yet — generate one above.';
   codesBody.innerHTML = '';
   if (codes.length === 0) {
     emptyMsg.style.display = 'block';
@@ -227,7 +256,7 @@ async function loadCodes() {
       saveBtn.disabled = true;
       saveBtn.textContent = 'Saving...';
       try {
-        const res = await fetch(`/codes/${c.short_code}`, {
+        const res = await api(`/codes/${c.short_code}`, {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ url: destInputEl.value }),
@@ -277,7 +306,7 @@ createForm.addEventListener('submit', async (e) => {
       formData.append('photo', photoInput.files[0]);
     }
 
-    const res = await fetch('/codes', {
+    const res = await api('/codes', {
       method: 'POST',
       body: formData,
     });

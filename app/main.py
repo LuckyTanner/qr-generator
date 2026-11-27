@@ -1,10 +1,11 @@
 import io
+import os
 import pathlib
 import secrets
 import string
 from typing import Optional
 
-from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from PIL import Image, ImageOps, UnidentifiedImageError
@@ -13,7 +14,7 @@ from sqlalchemy import desc
 from sqlalchemy.orm import Session
 
 from . import models, schemas
-from .database import Base, SessionLocal, add_missing_columns, engine
+from .database import IS_SQLITE, Base, SessionLocal, add_missing_columns, engine
 from .qr_style import DEFAULT_ACCENT, DEFAULT_BACKGROUND, build_qr_image
 
 Base.metadata.create_all(bind=engine)
@@ -30,6 +31,23 @@ URL_ADAPTER = TypeAdapter(HttpUrl)
 STORED_PHOTO_MAX_SIDE = 1600  # plenty for a QR render; keeps the database small
 
 app = FastAPI(title="Dynamic QR Code Generator")
+
+# Admin password: required to create, list, edit, or see stats for codes.
+# Scanning (/r/<code>) and the QR image itself stay public so printed codes keep working.
+# Set ADMIN_PASSWORD on the host (Render → Environment). For local development with
+# SQLite it may be left unset; on a hosted database the admin API refuses to run without it.
+ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "").strip()
+
+
+def require_admin(x_admin_password: Optional[str] = Header(None)) -> None:
+    if not ADMIN_PASSWORD:
+        if IS_SQLITE:
+            return  # local development
+        raise HTTPException(status_code=503, detail="Admin password is not configured on the server.")
+    if not x_admin_password or not secrets.compare_digest(
+        x_admin_password.encode(), ADMIN_PASSWORD.encode()
+    ):
+        raise HTTPException(status_code=401, detail="Wrong or missing admin password.")
 
 
 def get_db():
@@ -129,7 +147,7 @@ def _stored_photo(qr_code: models.QRCode) -> Optional[Image.Image]:
     return None
 
 
-@app.post("/codes", response_model=None)
+@app.post("/codes", response_model=None, dependencies=[Depends(require_admin)])
 async def create_code(
     request: Request,
     url: str = Form(...),
@@ -201,14 +219,14 @@ def get_qr_image(short_code: str, request: Request, db: Session = Depends(get_db
     return StreamingResponse(buf, media_type="image/png")
 
 
-@app.get("/codes", response_model=list[schemas.CodeOut])
+@app.get("/codes", response_model=list[schemas.CodeOut], dependencies=[Depends(require_admin)])
 def list_codes(request: Request, db: Session = Depends(get_db)):
     codes = db.query(models.QRCode).order_by(desc(models.QRCode.created_at)).all()
     base_url = str(request.base_url)
     return [to_code_out(c, base_url) for c in codes]
 
 
-@app.put("/codes/{short_code}", response_model=schemas.CodeOut)
+@app.put("/codes/{short_code}", response_model=schemas.CodeOut, dependencies=[Depends(require_admin)])
 def update_code(
     short_code: str,
     payload: schemas.CodeUpdate,
@@ -222,7 +240,7 @@ def update_code(
     return to_code_out(qr_code, str(request.base_url))
 
 
-@app.get("/codes/{short_code}/stats", response_model=schemas.StatsOut)
+@app.get("/codes/{short_code}/stats", response_model=schemas.StatsOut, dependencies=[Depends(require_admin)])
 def get_stats(short_code: str, db: Session = Depends(get_db)):
     qr_code = get_code_or_404(db, short_code)
     recent = (
